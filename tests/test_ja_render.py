@@ -78,6 +78,12 @@ class TestSignals(unittest.TestCase):
         self.assertEqual(en.non_japanese_cjk(text), ["㐀"])
         self.assertTrue(en.needs_render(text, 0.10))
 
+    def test_supplementary_cjk_ideograph_counts_as_non_japanese(self):
+        # U+20000 and up are CJK too, and cp932 cannot spell them either.
+        text = "𠀀はこの説明文で確認できます。"
+        self.assertEqual(en.non_japanese_cjk(text), ["𠀀"])
+        self.assertTrue(en.needs_render(text, 0.10))
+
 
 class TestTriggers(unittest.TestCase):
     """Leaks a charset test cannot see: Chinese words spelled with Japanese kanji."""
@@ -228,6 +234,16 @@ class TestBlocks(unittest.TestCase):
     def test_html_closed_on_the_same_line_does_not_swallow_the_next_line(self):
         text = "<pre>keep 数据 here</pre>\nこれは翻訳対象の日本語文章です。"
         self.assertTrue(any(b.strip() == "これは翻訳対象の日本語文章です。" for b in self._prose(text)))
+
+    def test_crlf_fence_ends_before_the_following_prose(self):
+        # split("\n") leaves \r on every line, so the closer must tolerate it.
+        text = "```\r\ncode 数据\r\n```\r\nこれは後続の翻訳対象文章です。"
+        self.assertTrue(any("code 数据" in b for b in self._literal(text)))
+        self.assertTrue(any("後続の翻訳対象" in b for b in self._prose(text)))
+
+    def test_crlf_round_trip_preserves_text(self):
+        text = "```\r\nx\r\n```\r\n\r\npara\r\n"
+        self.assertEqual("\n".join("\n".join(lines) for _, lines in en.prose_blocks(text)), text)
 
     def test_round_trip_preserves_text(self):
         text = "a\n\n```\nc\n```\n\nd\n\n    e\n"

@@ -55,8 +55,12 @@ _HTML_CLOSE = {
     for name in ("pre", "code", "script", "style", "textarea")
 }
 _KANA = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
-#: Extension A (U+3400-U+4DBF) is CJK too, and cp932 cannot spell it either.
-_CJK_OR_HANGUL = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+#: Extension A (U+3400-U+4DBF) and the supplementary planes (U+20000+, U+30000+) are
+#: CJK too, and cp932 cannot spell them either.
+_CJK_OR_HANGUL = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af"
+    r"\U00020000-\U0002fa1f\U00030000-\U000323af]"
+)
 
 #: Chinese function words a Japanese orthography can spell. The charset test cannot see
 #: them (``数据`` ``情况`` ``或其他``), and they are frequent in leaks, so they trigger a
@@ -346,7 +350,8 @@ def _closes_fence(line: str, char: str, least: int) -> bool:
     return bool(
         char
         and least >= 3
-        and re.fullmatch(r"[ \t]*" + re.escape(char) + "{%d,}[ \t]*" % least, line)
+        # \r? because split("\n") on a CRLF reply leaves the carriage return behind.
+        and re.fullmatch(r"[ \t]*" + re.escape(char) + "{%d,}[ \t]*\r?" % least, line)
     )
 
 
