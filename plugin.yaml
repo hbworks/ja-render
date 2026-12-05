@@ -1,5 +1,5 @@
 name: ja-render
-version: 0.6.3
+version: 0.6.4
 author: masato
 description: |
   Repair Chinese that leaked into Japanese chat output by re-rendering the affected

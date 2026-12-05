@@ -218,6 +218,8 @@ PLaMo 3 Translate 0.8B / LM Studio `:1234` / temp 0 / Apple M シリーズ 32GB�
 - リスト外の同形語は検出できません。見つけたら `_CN_MARKERS` に1語足す運用です
 - 0.8B なので稀に誤訳します（`漏れ`→`忘れ`）。`render_all: false` に戻すのが唯一の防御です
 - 検証するのは **span と identifier の形だけ**。意味の再構築は検証していません
+- 補助平面（U+20000 以上）は、未割り当てのコードポイントも CJK として送ります。Unicode の拡張追加
+  （拡張 J 以降）に追従するためで、正常なモデル出力には現れない字です
 - 日本語（cp932）前提です。他言語の混入には向きません
 - 成果物（`write_file` の中身）と reasoning は対象外です（フックが受け取らない）
 
@@ -231,7 +233,7 @@ PLaMo 3 Translate 0.8B / LM Studio `:1234` / temp 0 / Apple M シリーズ 32GB�
 ## テスト
 
 ```bash
-python -m unittest discover -s tests -v   # 58 tests
+python -m unittest discover -s tests -v   # 60 tests
 ```
 
 ## ライセンス

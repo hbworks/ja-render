@@ -91,6 +91,15 @@ class TestSignals(unittest.TestCase):
         self.assertEqual(en.non_japanese_cjk(text), [chr(0x323B0)])
         self.assertTrue(en.needs_render(text, 0.10))
 
+    def test_unassigned_codepoint_is_sent_on_purpose(self):
+        # Deliberate trade, not an oversight: filtering planes 2+ by
+        # unicodedata.category would re-open the Extension G/J gaps, because U+323B0 is
+        # "Cn" on Python 3.14 (Unicode 16) and U+31350 is "Cn" on Python 3.9 (Unicode 13).
+        # An unassigned codepoint cannot come from a working model; the cost is one call.
+        text = chr(0x2FFFD) + "はこの説明文で確認できます。"
+        self.assertEqual(en.non_japanese_cjk(text), [chr(0x2FFFD)])
+        self.assertTrue(en.needs_render(text, 0.10))
+
     def test_emoji_do_not_trigger_render(self):
         # Inverse guard: only planes 2 and up are treated as CJK, so an astral emoji
         # (plane 1) must not buy a paraphrase.
@@ -205,6 +214,13 @@ class TestVerify(unittest.TestCase):
         source = "unmatched ` opener; ``KEEP THIS``"
         self.assertEqual(en.spans(source), ["KEEP THIS"])
         self.assertIn("span", en.lossy_reason(source, "unmatched ` opener; ``CHANGED``"))
+
+    def test_leading_underscore_identifier_is_verified(self):
+        # The leading underscore run belongs to the identifier; starting the match
+        # after it is what previously yielded an empty set.
+        self.assertEqual(en.identifiers("設定_fooBarを確認"), {"_fooBar"})
+        self.assertEqual(en.identifiers("__init__ を編集"), {"__init__"})
+        self.assertIn("identifier", en.lossy_reason("設定_fooBarを確認", "設定_foobarを確認"))
 
     def test_identifier_beside_japanese_is_still_checked(self):
         # \b is Unicode-aware, so 設定fooBar used to yield no identifier at all.

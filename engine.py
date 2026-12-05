@@ -87,7 +87,9 @@ _CN_MARKERS = (
 _IDENT = re.compile(
     # Lookbehind, not \b: Python's \b is Unicode-aware, so ``設定fooBar`` has no
     # boundary before ``fooBar`` and the identifier would never be checked.
-    r"(?<![A-Za-z0-9_])(?:"
+    # A leading underscore run is part of the identifier, or ``設定_fooBar`` and
+    # ``__init__`` would yield nothing (the lookbehind rejects starting after it).
+    r"(?<![A-Za-z0-9_])_*(?:"
     r"[A-Za-z0-9][A-Za-z0-9_-]*(?:[./:_][A-Za-z0-9_-]+)+"
     r"|[A-Za-z]*[0-9][A-Za-z0-9]*"
     r"|[a-z]+[A-Z][A-Za-z0-9]*"
