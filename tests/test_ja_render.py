@@ -253,7 +253,8 @@ class TestBlocks(unittest.TestCase):
         self.assertTrue(any("indented" in b for b in self._literal(text)))
 
     def test_html_literal_element(self):
-        text = "before <pre>keep 数据 here</pre> after"
+        # A raw-text block starts the line; its content is never sent.
+        text = "<pre>keep 数据 here</pre> after"
         blocks = en.prose_blocks(text)
         self.assertTrue(any(lit and "数据" in "\n".join(lines) for lit, lines in blocks))
 
@@ -264,16 +265,20 @@ class TestBlocks(unittest.TestCase):
         self.assertEqual([b for b in self._prose(text) if b.strip()], [text])
         self.assertEqual(self._literal(text), [])
 
-    def test_block_element_after_inline_code_keeps_the_line_literal(self):
-        # Searching only the first tag made ``<pre>`` invisible once ``<code>`` came first,
-        # and the literal content was sent.
+    def test_inline_block_element_beside_code_leaves_the_line_as_prose(self):
+        # A mid-line element is inline content, not a block: the line is sent and every
+        # element must come back verbatim, which is what keeps ``数据`` inside ``<pre>``.
         text = "説明 <code>x</code> <pre>秘密の中文数据</pre> 後続です。"
-        self.assertTrue(any("秘密の中文数据" in b for b in self._literal(text)))
-        self.assertEqual([b for b in self._prose(text) if b.strip()], [])
+        self.assertEqual([b for b in self._prose(text) if b.strip()], [text])
+        self.assertIn("<pre>秘密の中文数据</pre>", en.html_elements(text))
+        changed = text.replace("秘密の中文数据", "秘密")
+        self.assertIn("html element", en.lossy_reason(text, changed))
 
-    def test_unbalanced_second_code_element_makes_the_line_literal(self):
-        text = "説明 <code>a</code> と <code>b"
-        self.assertTrue(any("<code>b" in b for b in self._literal(text)))
+    def test_mentioned_tag_is_guarded_verbatim(self):
+        text = "説明 <code>a</code> と <code>b の話"
+        self.assertEqual([b for b in self._prose(text) if b.strip()], [text])
+        self.assertIn("<code>", en.html_elements(text))
+        self.assertIn("html element", en.lossy_reason(text, text.replace("<code>", "code")))
 
     def test_multiline_code_element_is_still_literal(self):
         text = "前の行\n<pre>\ncode 数据\n</pre>\n後ろの行"
@@ -305,14 +310,14 @@ class TestBlocks(unittest.TestCase):
         text = "```\r\nx\r\n```\r\n\r\npara\r\n"
         self.assertEqual("\n".join("\n".join(lines) for _, lines in en.prose_blocks(text)), text)
 
-    def test_no_block_element_content_is_ever_prose(self):
-        # Invariant, not a single shape: whatever the order of tags on a line, text inside
-        # a block element must never end up in a prose block (it would be sent).
+    def test_line_start_block_content_is_never_prose(self):
+        # Invariant: a raw-text block that starts the line must never leak into prose
+        # (that text would be sent to the model). Mid-line elements are inline content and
+        # are handled by the verbatim guard instead.
         shapes = [
             "<pre>秘密</pre>",
-            "説明 <pre>秘密</pre>",
-            "<code>x</code> <pre>秘密</pre>",
-            "説明 <code>x</code> <pre>秘密</pre> 続き",
+            "<pre>秘密</pre> 続き",
+            "  <pre>秘密</pre>",
             "<script>秘密</script>",
             "<style>秘密</style>",
             "<textarea>秘密</textarea>",
@@ -393,19 +398,17 @@ class TestRender(unittest.TestCase):
         self.assertEqual(en.render(source, en.Settings()), source)
         self.assertEqual(model.seen, [source])
 
-    def test_literal_content_after_inline_code_is_never_sent(self):
-        text = "説明文 <code>x</code> <pre>秘密の中文数据</pre> 後続説明です。"
+    def test_inline_script_mention_is_still_sent(self):
+        # Real buddy turn 2026-12-06 03:54: an HTML explanation that mentioned <script>
+        # inline was excluded whole (dbg no-jobs), so nothing was repaired.
+        text = "HTML は <script> 内の JavaScript からデータにアクセスできる仕組みです。"
         cfg = en.Settings(lambda key, default=None: {
             "render_all": True, "render_min_chars": 0,
         }.get(key, default))
         seen = []
-        self._orig = en._request
         en._request = lambda body, _cfg: (seen.append(body), body)[1]
-        try:
-            en.render(text, cfg)
-        finally:
-            en._request = self._orig
-        self.assertFalse(any("秘密の中文数据" in body for body in seen), seen)
+        en.render(text, cfg)
+        self.assertEqual(seen, [text])
 
     def test_mangled_inline_code_element_is_refused(self):
         source = "この説明文で <code>data</code> の插件を設定します。"
@@ -521,6 +524,25 @@ class TestRenderAll(unittest.TestCase):
         out = en.render("\n\n".join(paras), self._cfg(render_parallel=4))
         self.assertEqual(sorted(model.seen), sorted(paras))
         self.assertEqual(out, "\n\n".join(paras))   # model returns input unchanged
+
+    def test_parallel_workers_keep_the_callers_context(self):
+        # Hermes resolves record.hermes_home from a ContextVar, and ThreadPoolExecutor does
+        # not inherit it: without copy_context() the per-paragraph logs land in the default
+        # profile's log file instead of this profile's.
+        import contextvars
+
+        var = contextvars.ContextVar("probe", default="unset")
+        var.set("caller")
+        seen = []
+
+        def fake(body, cfg):
+            seen.append(var.get())
+            return body
+
+        en._request = fake
+        paras = [CLEAN_JA + " %d" % n for n in range(3)]
+        en.render("\n\n".join(paras), self._cfg(render_parallel=3))
+        self.assertEqual(seen, ["caller"] * 3)
 
     def test_parallel_failure_stays_fail_open(self):
         model = FakeModel({MIXED_JA: OSError("boom")})

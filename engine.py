@@ -35,6 +35,7 @@ import os
 import re
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 
 logger = logging.getLogger(__name__)
 
@@ -49,17 +50,21 @@ STOP = ("<|plamo:tag|>", "<|plamo:bos|>")
 _BT = chr(96)
 _BT_RUN = re.compile(_BT + r"+")
 _FENCE = re.compile(r"^[ \t]*(" + _BT + r"{3,}|~{3,})")
-#: Block/raw-text elements: one of these anywhere on a line makes the whole line literal.
-_HTML_BLOCK = re.compile(r"<(pre|script|style|textarea)\b", re.I)
-#: ``<code>`` is inline, so it may share a line with prose (see prose_blocks).
-_HTML_CODE_OPEN = re.compile(r"<code\b", re.I)
+#: Raw-text blocks: they must START the line, as in CommonMark. A mid-sentence ``<pre>`` is
+#: inline content, not a block — treating it as one silently excluded whole paragraphs that
+#: merely mentioned a tag (measured 2026-12-06: a reply about HTML lost every paragraph
+#: because of one inline ``<script>``).
+_HTML_BLOCK = re.compile(r"^ {0,3}<(pre|script|style|textarea)\b", re.I)
 _HTML_CLOSE = {
     name: re.compile(r"</" + name + r"\s*>", re.I)
     for name in ("pre", "code", "script", "style", "textarea")
 }
-#: ``<code>…</code>`` on one line. Such a line is prose (only the element is literal), so
-#: the element is held verbatim by lossy_reason() instead of skipping the paragraph.
-_HTML_CODE = re.compile(r"<code\b[^>]*>.*?</code\s*>", re.I)
+#: A literal element that opens and closes on one line. Its line stays prose, and the element
+#: (tags included) is held verbatim by lossy_reason() instead of skipping the paragraph.
+_HTML_ELEMENT = re.compile(
+    r"<(pre|code|script|style|textarea)\b[^>]*>.*?</\1\s*>", re.I)
+#: A lone tag of one of those elements (``<script>`` mentioned mid-sentence).
+_HTML_TAG = re.compile(r"</?(?:pre|code|script|style|textarea)\b[^>]*>", re.I)
 _KANA = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
 #: CJK and Hangul, by block rather than by codepoint list. Everything from U+20000 up is
 #: a CJK ideograph extension (B through J today, K and later next), so an astral character
@@ -252,8 +257,14 @@ def spans(text: str) -> list[str]:
 
 
 def html_elements(text: str) -> list[str]:
-    """Inline ``<code>`` elements, which travel with the paragraph and must survive."""
-    return [m.group(0) for m in _HTML_CODE.finditer(text)]
+    """Literal elements and tags that travel with a prose paragraph and must survive.
+
+    Whole elements come first (their inner text is part of the guarantee), then any lone tag,
+    so a mentioned ``<script>`` cannot be renamed either.
+    """
+    found = [m.group(0) for m in _HTML_ELEMENT.finditer(text)]
+    found.extend(tag for tag in (m.group(0) for m in _HTML_TAG.finditer(text)) if tag not in found)
+    return found
 
 
 def identifiers(text: str) -> set[str]:
@@ -427,10 +438,10 @@ def prose_blocks(text: str):
             fence_char, fence_len = fence.group(1)[0], len(fence.group(1))
             current.append(line)
             continue
-        html_block = _HTML_BLOCK.search(line)
+        html_block = _HTML_BLOCK.match(line)
         if html_block:
-            # A block element excludes its whole line: finding only the *first* tag would
-            # let a trailing ``<pre>`` ride along in prose and get sent.
+            # Raw-text blocks are excluded whole. A mid-line element is inline content: the
+            # line stays prose and lossy_reason() holds the element verbatim.
             name = html_block.group(1).lower()
             closed = _HTML_CLOSE[name].search(line, html_block.end())
             flush()
@@ -442,16 +453,6 @@ def prose_blocks(text: str):
             else:
                 in_html = name
             continue
-        if _HTML_CODE_OPEN.search(line):
-            # One-line ``<code>`` keeps the line as prose (the element is held verbatim by
-            # lossy_reason); an element that does not close, or a second unbalanced one,
-            # makes the line literal.
-            if len(_HTML_CODE_OPEN.findall(line)) > len(_HTML_CLOSE["code"].findall(line)):
-                flush()
-                state = "literal"
-                in_html = "code"
-                current.append(line)
-                continue
         indented = line.startswith("    ") or line.startswith("\t")
         wanted = "indent" if indented else None
         if wanted != state:
@@ -493,7 +494,13 @@ def render(text: str, cfg: Settings) -> str:
             results[index] = translate(body, cfg)
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            pending = {pool.submit(translate, body, cfg): index for index, body in jobs}
+            # Copy the caller's context per job. A worker thread does not inherit contextvars,
+            # so Hermes resolves record.hermes_home to the default profile and every per-
+            # paragraph line lands in the wrong log file (measured 2026-12-06).
+            pending = {
+                pool.submit(copy_context().run, translate, body, cfg): index
+                for index, body in jobs
+            }
             for future in as_completed(pending):
                 index = pending[future]
                 try:
