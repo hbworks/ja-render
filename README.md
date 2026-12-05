@@ -231,7 +231,7 @@ PLaMo 3 Translate 0.8B / LM Studio `:1234` / temp 0 / Apple M シリーズ 32GB�
 ## テスト
 
 ```bash
-python -m unittest discover -s tests -v   # 46 tests
+python -m unittest discover -s tests -v   # 53 tests
 ```
 
 ## ライセンス

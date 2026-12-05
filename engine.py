@@ -33,7 +33,6 @@ import json
 import logging
 import os
 import re
-import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -56,7 +55,8 @@ _HTML_CLOSE = {
     for name in ("pre", "code", "script", "style", "textarea")
 }
 _KANA = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
-_CJK_OR_HANGUL = re.compile(r"[\u4e00-\u9fff\uac00-\ud7af]")
+#: Extension A (U+3400-U+4DBF) is CJK too, and cp932 cannot spell it either.
+_CJK_OR_HANGUL = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 
 #: Chinese function words a Japanese orthography can spell. The charset test cannot see
 #: them (``数据`` ``情况`` ``或其他``), and they are frequent in leaks, so they trigger a
@@ -71,7 +71,9 @@ _CN_MARKERS = (
     "插件", "文档", "功能", "文件", "修改",
 )
 _IDENT = re.compile(
-    r"\b(?:"
+    # Lookbehind, not \b: Python's \b is Unicode-aware, so ``設定fooBar`` has no
+    # boundary before ``fooBar`` and the identifier would never be checked.
+    r"(?<![A-Za-z0-9_])(?:"
     r"[A-Za-z0-9][A-Za-z0-9_-]*(?:[./:_][A-Za-z0-9_-]+)+"
     r"|[A-Za-z]*[0-9][A-Za-z0-9]*"
     r"|[a-z]+[A-Z][A-Za-z0-9]*"
@@ -220,7 +222,8 @@ def spans(text: str) -> list[str]:
         run = len(open_m.group(0))
         close = re.compile(r"(?<!" + _BT + r")" + _BT * run + r"(?!" + _BT + r")").search(text, open_m.end())
         if not close:
-            break
+            pos = open_m.end()          # unmatched opener: skip it, keep looking
+            continue
         found.append(text[open_m.end():close.start()])
         pos = close.end()
     return found
@@ -307,14 +310,17 @@ def _request(text: str, cfg: Settings) -> str:
     request = urllib.request.Request(cfg.endpoint, json.dumps(body).encode("utf-8"), headers)
     with urllib.request.urlopen(request, timeout=cfg.timeout) as response:
         payload = json.load(response)
-    return (payload["choices"][0]["message"].get("content") or "").strip()
+    message = payload["choices"][0]["message"]
+    content = message.get("content") if isinstance(message, dict) else None
+    # A valid JSON body can still carry a non-string content: treat it as empty.
+    return content.strip() if isinstance(content, str) else ""
 
 
 def translate(text: str, cfg: Settings) -> str | None:
     """Translate one paragraph. None means "do not use the result"."""
     try:
         out = _request(text, cfg)
-    except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError) as exc:
+    except Exception as exc:  # noqa: BLE001 - fail-open is the contract (SPEC 6)
         logger.warning("ja-render: endpoint failed (%s); paragraph left as written", exc)
         return None
     if not out:
@@ -335,6 +341,15 @@ def translate(text: str, cfg: Settings) -> str | None:
 # ---------------------------------------------------------------------- blocks
 
 
+def _closes_fence(line: str, char: str, least: int) -> bool:
+    """Closing fence: same marker as the opener, at least as long, nothing after it."""
+    return bool(
+        char
+        and least >= 3
+        and re.fullmatch(r"[ \t]*" + re.escape(char) + "{%d,}[ \t]*" % least, line)
+    )
+
+
 def prose_blocks(text: str):
     """Yield ``(is_literal, lines)`` groups: prose paragraphs and everything else.
 
@@ -352,10 +367,11 @@ def prose_blocks(text: str):
             current.clear()
 
     in_html = None
+    fence_char, fence_len = "", 0
     for line in lines:
         if state == "fence":
             current.append(line)
-            if _FENCE.match(line) and line.strip().strip(_BT + "~") == "":
+            if _closes_fence(line, fence_char, fence_len):
                 flush()
                 state = None
             continue
@@ -377,14 +393,20 @@ def prose_blocks(text: str):
         if fence:
             flush()
             state = "fence"
+            fence_char, fence_len = fence.group(1)[0], len(fence.group(1))
             current.append(line)
             continue
         html = _HTML_LITERAL.search(line)
         if html:
             flush()
             state = "literal"
-            in_html = html.group(1).lower()
+            name = html.group(1).lower()
             current.append(line)
+            if _HTML_CLOSE[name].search(line, html.end()):
+                flush()          # opened and closed on the same line: below is prose
+                state = None
+            else:
+                in_html = name
             continue
         indented = line.startswith("    ") or line.startswith("\t")
         wanted = "indent" if indented else None
@@ -429,7 +451,12 @@ def render(text: str, cfg: Settings) -> str:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             pending = {pool.submit(translate, body, cfg): index for index, body in jobs}
             for future in as_completed(pending):
-                results[pending[future]] = future.result()
+                index = pending[future]
+                try:
+                    results[index] = future.result()
+                except Exception as exc:  # noqa: BLE001 - one paragraph's failure stays local
+                    logger.warning("ja-render: worker failed (%s); paragraph left as written", exc)
+                    results[index] = None
 
     out, changed = [], False
     for index, (is_literal, lines) in enumerate(blocks):

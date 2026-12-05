@@ -5,6 +5,7 @@ Run with the Hermes interpreter:
 """
 
 import importlib.util
+import io
 import pathlib
 import sys
 import unittest
@@ -71,6 +72,12 @@ class TestSignals(unittest.TestCase):
         self.assertTrue(en.needs_render(MIXED_JA, 0.10))
         self.assertTrue(en.needs_render(EN, 0.10))
 
+    def test_cjk_extension_a_counts_as_non_japanese(self):
+        # U+3400-U+4DBF is CJK too and cp932 cannot spell it either.
+        text = "㐀はこの説明文で確認できます。"
+        self.assertEqual(en.non_japanese_cjk(text), ["㐀"])
+        self.assertTrue(en.needs_render(text, 0.10))
+
 
 class TestTriggers(unittest.TestCase):
     """Leaks a charset test cannot see: Chinese words spelled with Japanese kanji."""
@@ -126,6 +133,23 @@ class TestRequestShape(unittest.TestCase):
         cfg = self._cfg(render_api_key_file=path)
         self.assertEqual(en._api_key(cfg), "abc123")
 
+    def test_non_string_content_is_fail_open(self):
+        class _Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        original = en.urllib.request.urlopen
+        body = b'{"choices":[{"message":{"content":{"unexpected":"shape"}}}]}'
+        en.urllib.request.urlopen = lambda request, timeout=None: _Resp(body)
+        try:
+            self.assertEqual(en._request("テスト段落です。", self._cfg()), "")
+            self.assertIsNone(en.translate("テスト段落です。", self._cfg()))
+        finally:
+            en.urllib.request.urlopen = original
+
     def test_missing_key_file_is_not_fatal(self):
         cfg = self._cfg(render_api_key_file="/nonexistent/.env")
         self.assertEqual(en._api_key(cfg), "")
@@ -157,6 +181,16 @@ class TestVerify(unittest.TestCase):
         self.assertEqual(en.lossy_reason("`数据` を確認", "`データ` を確認"), "")
         self.assertEqual(en.lossy_reason("`情况` が違う", "`状況` が違う"), "")
 
+    def test_unmatched_backtick_does_not_hide_a_later_span(self):
+        source = "unmatched ` opener; ``KEEP THIS``"
+        self.assertEqual(en.spans(source), ["KEEP THIS"])
+        self.assertIn("span", en.lossy_reason(source, "unmatched ` opener; ``CHANGED``"))
+
+    def test_identifier_beside_japanese_is_still_checked(self):
+        # \b is Unicode-aware, so 設定fooBar used to yield no identifier at all.
+        self.assertEqual(en.identifiers("設定fooBarを確認"), {"fooBar"})
+        self.assertIn("identifier", en.lossy_reason("設定fooBarを確認", "設定foobarを確認"))
+
 
 class TestBlocks(unittest.TestCase):
     def _literal(self, text):
@@ -184,6 +218,16 @@ class TestBlocks(unittest.TestCase):
         text = CLEAN_JA + "\n\n" + MIXED_JA
         prose = [b for b in self._prose(text) if b.strip()]
         self.assertEqual(len(prose), 2)
+
+    def test_fence_closer_must_match_the_opener(self):
+        # 4-backtick opener closed by 3 backticks used to end the fence early.
+        for text in ("````\n数据\n```\nstill code\n````\nafter", "~~~\n数据\n```\nstill code\n~~~"):
+            self.assertFalse(any("still code" in b for b in self._prose(text)), text)
+            self.assertTrue(any("still code" in b for b in self._literal(text)), text)
+
+    def test_html_closed_on_the_same_line_does_not_swallow_the_next_line(self):
+        text = "<pre>keep 数据 here</pre>\nこれは翻訳対象の日本語文章です。"
+        self.assertTrue(any(b.strip() == "これは翻訳対象の日本語文章です。" for b in self._prose(text)))
 
     def test_round_trip_preserves_text(self):
         text = "a\n\n```\nc\n```\n\nd\n\n    e\n"
@@ -233,6 +277,19 @@ class TestRender(unittest.TestCase):
         en._request = model
         self.assertEqual(en.render(source, en.Settings()), source)
         self.assertIn("refused", "refused")
+
+    def test_one_paragraph_raising_does_not_cancel_the_others(self):
+        # A worker exception that is not an OSError/ValueError used to escape to the
+        # hook, so the successful paragraph's replacement was discarded too.
+        bad = MIXED_JA
+        model = FakeModel({CLEAN_JA: "書き換えた段落です。", bad: RuntimeError("boom")})
+        en._request = model
+        cfg = en.Settings(lambda key, default=None: {
+            "render_all": True, "render_parallel": 2, "render_check_tokens": False,
+        }.get(key, default))
+        out = en.render(CLEAN_JA + "\n\n" + bad, cfg)
+        self.assertTrue(out.startswith("書き換えた段落です。"))
+        self.assertTrue(out.endswith(bad))
 
     def test_short_block_is_skipped(self):
         model = FakeModel({})
