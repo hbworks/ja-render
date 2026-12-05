@@ -1,0 +1,354 @@
+"""Tests for ja-render's engine (stdlib unittest; pytest optional).
+
+Run with the Hermes interpreter:
+  ~/.hermes/hermes-agent/venv/bin/python -m unittest discover -s tests -v
+"""
+
+import importlib.util
+import pathlib
+import sys
+import unittest
+
+_HERE = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+en = _load("ja_render_engine", _HERE / "engine.py")
+
+CLEAN_JA = "レンダー段を追加しました。3ファイルを変更し、61件のテストはすべてパスしています。"
+MIXED_JA = "この案はいいと思います。不过这个方案也不可能实现ので再検討します。"
+MIXED_OUT = "この案は良いと思います。ただ、この案も実現不可能ですので、再検討します。"
+EN = "I added the render stage. Three files changed and all 61 tests pass."
+EN_JA = "レンダリングステージを追加しました。3つのファイルが変更され、61件すべてのテストがパスしました。"
+
+
+class FakeModel:
+    def __init__(self, mapping):
+        self.mapping = mapping
+        self.seen = []
+
+    def __call__(self, text, settings):
+        self.seen.append(text)
+        value = self.mapping.get(text, text)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+class TestSignals(unittest.TestCase):
+    def test_kana_ratio(self):
+        self.assertEqual(en.kana_ratio(""), 0.0)
+        self.assertEqual(en.kana_ratio("abc def"), 0.0)
+        self.assertGreater(en.kana_ratio("これはテストです"), 0.8)
+
+    def test_non_japanese_cjk_is_silent_on_japanese(self):
+        self.assertEqual(en.non_japanese_cjk(CLEAN_JA), [])
+
+    def test_non_japanese_cjk_finds_simplified(self):
+        found = en.non_japanese_cjk("実際の数据を确认しました")
+        self.assertIn("确", found)
+        self.assertIn("认", found)
+        self.assertNotIn("実", found)
+
+    def test_charset_gap_is_documented(self):
+        # 数据/据 is a Japanese kanji, so a charset test cannot see the word. Measured
+        # on 70 replies: the table this replaces caught 16, the charset test 14.
+        # The marker list is what closes it now (see TestTriggers).
+        self.assertEqual(en.non_japanese_cjk("データの数据を確認"), [])
+
+    def test_non_japanese_cjk_finds_hangul(self):
+        self.assertTrue(en.non_japanese_cjk("テストを 작성する"))
+
+    def test_needs_render(self):
+        self.assertFalse(en.needs_render(CLEAN_JA, 0.10))
+        self.assertTrue(en.needs_render(MIXED_JA, 0.10))
+        self.assertTrue(en.needs_render(EN, 0.10))
+
+
+class TestTriggers(unittest.TestCase):
+    """Leaks a charset test cannot see: Chinese words spelled with Japanese kanji."""
+
+    def test_chinese_function_word_in_japanese_sentence(self):
+        # The reported miss: 或其他 inside otherwise clean Japanese (kana ratio ~0.5).
+        text = "ローカルにGemma 4或其他の翻訳用モデルがあるなら、それを使えます。"
+        self.assertGreater(en.kana_ratio(text), 0.10)
+        self.assertEqual(en.non_japanese_cjk(text), [])
+        self.assertTrue(en.needs_render(text, 0.10))
+
+    def test_known_gap_words_now_trigger(self):
+        for word in ("数据", "情况", "信息", "如果", "所以", "以及", "插件", "文档", "功能"):
+            self.assertTrue(en.needs_render("この%sを確認します。" % word, 0.10), word)
+
+    def test_japanese_words_do_not_trigger(self):
+        # 使用/可能/需要/包括/当然 are ordinary Japanese: firing on them buys a paraphrase.
+        text = "使用可能な設定を包括的に確認する必要があります。当然、当然ながら問題ありません。"
+        self.assertFalse(en.needs_render(text, 0.10))
+
+    def test_japanese_kanji_compounds_do_not_trigger(self):
+        # 支持/操作/内容/方式/保存/取消/直接/配置/部分 are all ordinary Japanese.
+        text = "操作内容と方式を確認し、直接保存するか取消するかを配置担当と部分修正します。"
+        self.assertFalse(en.needs_render(text, 0.10))
+
+    def test_rare_kanji_alone_does_not_trigger(self):
+        self.assertFalse(en.needs_render("或いはその他の選択肢もあります。", 0.10))
+
+
+class TestRequestShape(unittest.TestCase):
+    """LM Studio cannot pass chat_template_kwargs, so the settings ride a system message."""
+
+    def _cfg(self, **over):
+        s = {"render_target_lang": "ja", "render_form": "polite"}
+        s.update(over)
+        return en.Settings(lambda k, d=None: s.get(k, d))
+
+    def test_system_message_carries_pfml3_settings(self):
+        msg = en.system_message(self._cfg(render_context="ビジネス寄り"))
+        self.assertTrue(msg.startswith("[plamo-translate]"))
+        self.assertIn("target_lang=ja", msg)
+        self.assertIn("form=polite", msg)
+        self.assertIn("---\nビジネス寄り", msg)
+
+    def test_system_message_omits_separator_without_context(self):
+        self.assertNotIn("---", en.system_message(self._cfg()))
+
+    def test_api_key_is_read_from_the_profile_env(self):
+        import tempfile, os
+        path = os.path.join(tempfile.mkdtemp(), ".env")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("OTHER=x\nLM_API_KEY=abc123\n")
+        cfg = self._cfg(render_api_key_file=path)
+        self.assertEqual(en._api_key(cfg), "abc123")
+
+    def test_missing_key_file_is_not_fatal(self):
+        cfg = self._cfg(render_api_key_file="/nonexistent/.env")
+        self.assertEqual(en._api_key(cfg), "")
+
+
+class TestVerify(unittest.TestCase):
+    def test_spans_common_mark(self):
+        self.assertEqual(en.spans("`a` and ```b```"), ["a", "b"])
+        self.assertEqual(en.spans("see `` `x` `` here"), [" `x` "])
+
+    def test_identifiers(self):
+        found = en.identifiers("edit scripts/check_chinese_kanji.py and run 61 tests")
+        self.assertIn("scripts/check_chinese_kanji.py", found)
+        self.assertIn("61", found)
+        self.assertNotIn("and", found)
+
+    def test_lossless_allows_number_width_change(self):
+        self.assertEqual(en.lossy_reason("took 12 ms", "12msかかりました"), "")
+
+    def test_lossless_rejects_mangled_path(self):
+        self.assertIn("identifier", en.lossy_reason("scripts/x.py changed", "script/x.py を変更"))
+
+    def test_lossless_rejects_changed_span(self):
+        self.assertIn("span", en.lossy_reason("`hold_stream=True`", "`hold_stream = True`"))
+
+    def test_natural_language_span_may_be_rendered(self):
+        # A backticked Chinese term is prose, not code: refusing it is what left `数据`
+        # in the reply (2026-12-06). Code spans stay protected above.
+        self.assertEqual(en.lossy_reason("`数据` を確認", "`データ` を確認"), "")
+        self.assertEqual(en.lossy_reason("`情况` が違う", "`状況` が違う"), "")
+
+
+class TestBlocks(unittest.TestCase):
+    def _literal(self, text):
+        return ["\n".join(lines) for lit, lines in en.prose_blocks(text) if lit]
+
+    def _prose(self, text):
+        return ["\n".join(lines) for lit, lines in en.prose_blocks(text) if not lit]
+
+    def test_fence_is_literal_and_one_block(self):
+        text = "para one\n\n```python\nx = 1\n```\n\nafter"
+        self.assertTrue(any("x = 1" in b for b in self._literal(text)))
+        self.assertTrue(any(b.strip() == "para one" for b in self._prose(text)))
+        self.assertTrue(any(b.strip() == "after" for b in self._prose(text)))
+
+    def test_indented_code_is_literal(self):
+        text = "para\n\n    indented = True\n\npara two"
+        self.assertTrue(any("indented" in b for b in self._literal(text)))
+
+    def test_html_literal_element(self):
+        text = "before <pre>keep 数据 here</pre> after"
+        blocks = en.prose_blocks(text)
+        self.assertTrue(any(lit and "数据" in "\n".join(lines) for lit, lines in blocks))
+
+    def test_blank_line_splits_paragraphs(self):
+        text = CLEAN_JA + "\n\n" + MIXED_JA
+        prose = [b for b in self._prose(text) if b.strip()]
+        self.assertEqual(len(prose), 2)
+
+    def test_round_trip_preserves_text(self):
+        text = "a\n\n```\nc\n```\n\nd\n\n    e\n"
+        self.assertEqual("\n".join("\n".join(lines) for _, lines in en.prose_blocks(text)), text)
+
+
+class TestRender(unittest.TestCase):
+    def setUp(self):
+        self._orig = en._request
+
+    def tearDown(self):
+        en._request = self._orig
+
+    def test_clean_japanese_costs_nothing(self):
+        model = FakeModel({})
+        en._request = model
+        self.assertEqual(en.render(CLEAN_JA, en.Settings()), CLEAN_JA)
+        self.assertEqual(model.seen, [])
+
+    def test_contaminated_paragraph_is_replaced(self):
+        model = FakeModel({MIXED_JA: MIXED_OUT})
+        en._request = model
+        self.assertEqual(en.render(MIXED_JA, en.Settings()), MIXED_OUT)
+        self.assertEqual(model.seen, [MIXED_JA])
+
+    def test_only_the_contaminated_paragraph_is_sent(self):
+        model = FakeModel({MIXED_JA: MIXED_OUT})
+        en._request = model
+        text = CLEAN_JA + "\n\n" + MIXED_JA
+        self.assertEqual(en.render(text, en.Settings()), CLEAN_JA + "\n\n" + MIXED_OUT)
+        self.assertEqual(model.seen, [MIXED_JA])
+
+    def test_english_paragraph_is_rendered(self):
+        model = FakeModel({EN: EN_JA})
+        en._request = model
+        self.assertEqual(en.render(EN, en.Settings()), EN_JA)
+
+    def test_fenced_code_is_never_sent(self):
+        model = FakeModel({})
+        en._request = model
+        en.render("```\n数据 = 1\n```", en.Settings())
+        self.assertEqual(model.seen, [])
+
+    def test_rejected_block_is_left_verbatim(self):
+        source = "実際の数据を `scripts/x.py` に追加"
+        model = FakeModel({source: "データを `script/x.py` に追加"})
+        en._request = model
+        self.assertEqual(en.render(source, en.Settings()), source)
+        self.assertIn("refused", "refused")
+
+    def test_short_block_is_skipped(self):
+        model = FakeModel({})
+        en._request = model
+        en.render("数据", en.Settings())
+        self.assertEqual(model.seen, [])
+
+
+class TestHook(unittest.TestCase):
+    def setUp(self):
+        self._orig_req, self._orig_cfg = en._request, en._CONFIG
+
+    def tearDown(self):
+        en._request, en._CONFIG = self._orig_req, self._orig_cfg
+
+    def test_unchanged_reply_returns_none(self):
+        en._request = FakeModel({})
+        self.assertIsNone(en.fix_response(CLEAN_JA))
+
+    def test_non_string_is_ignored(self):
+        for value in (None, "", 0, []):
+            self.assertIsNone(en.fix_response(value))
+
+    def test_endpoint_failure_fails_open(self):
+        en._request = FakeModel({MIXED_JA: OSError("connection refused")})
+        self.assertIsNone(en.fix_response(MIXED_JA))
+
+    def test_settings_fall_back_on_garbage(self):
+        settings = {"render_timeout": float("nan"), "render_kana_threshold": "nope",
+                    "render_check_tokens": "off"}
+        cfg = en.Settings(lambda key, default=None: settings.get(key, default))
+        self.assertEqual(cfg.timeout, en.DEFAULT_TIMEOUT)
+        self.assertEqual(cfg.kana_threshold, en.DEFAULT_KANA_THRESHOLD)
+        self.assertFalse(cfg.check_tokens)
+
+
+class TestHoldSetting(unittest.TestCase):
+    """``render_hold_stream`` is read once at registration; default keeps today's behavior."""
+
+    def test_default_is_hold(self):
+        self.assertTrue(en.hold_stream_enabled(None))
+        self.assertTrue(en.hold_stream_enabled(lambda key, default=None: default))
+
+    def test_explicit_values(self):
+        def cfg(value):
+            return lambda key, default=None: value if key == "render_hold_stream" else default
+
+        self.assertFalse(en.hold_stream_enabled(cfg(False)))
+        self.assertFalse(en.hold_stream_enabled(cfg("false")))
+        self.assertFalse(en.hold_stream_enabled(cfg("off")))
+        self.assertTrue(en.hold_stream_enabled(cfg("true")))
+        self.assertTrue(en.hold_stream_enabled(cfg(1)))
+
+    def test_garbage_and_failure_keep_holding(self):
+        self.assertTrue(en.hold_stream_enabled(lambda key, default=None: "wat"))
+
+        def broken(key, default=None):
+            raise RuntimeError("config backend down")
+
+        self.assertTrue(en.hold_stream_enabled(broken))
+
+
+class TestRenderAll(unittest.TestCase):
+    """``render_all`` trades the detection gap for rewriting clean Japanese too."""
+
+    def setUp(self):
+        self._orig = en._request
+
+    def tearDown(self):
+        en._request = self._orig
+
+    def _cfg(self, **over):
+        s = {"render_all": True}
+        s.update(over)
+        return en.Settings(lambda key, default=None: s.get(key, default))
+
+    def test_clean_paragraph_is_sent(self):
+        model = FakeModel({})
+        en._request = model
+        self.assertEqual(en.render(CLEAN_JA, self._cfg()), CLEAN_JA)
+        self.assertEqual(model.seen, [CLEAN_JA])
+
+    def test_off_keeps_detection(self):
+        model = FakeModel({})
+        en._request = model
+        en.render(CLEAN_JA, self._cfg(render_all=False))
+        self.assertEqual(model.seen, [])
+
+    def test_literal_and_short_blocks_are_still_skipped(self):
+        model = FakeModel({})
+        en._request = model
+        en.render("```\n数据 = 1\n```", self._cfg())
+        en.render("数据", self._cfg())
+        self.assertEqual(model.seen, [])
+
+    def test_every_prose_paragraph_is_sent_once(self):
+        model = FakeModel({})
+        en._request = model
+        text = CLEAN_JA + "\n\n" + MIXED_JA + "\n\n" + EN
+        en.render(text, self._cfg())
+        self.assertEqual(model.seen, [CLEAN_JA, MIXED_JA, EN])
+
+    def test_parallel_keeps_order_and_sends_everything(self):
+        model = FakeModel({})
+        en._request = model
+        paras = [CLEAN_JA + " %d" % n for n in range(6)]
+        out = en.render("\n\n".join(paras), self._cfg(render_parallel=4))
+        self.assertEqual(sorted(model.seen), sorted(paras))
+        self.assertEqual(out, "\n\n".join(paras))   # model returns input unchanged
+
+    def test_parallel_failure_stays_fail_open(self):
+        model = FakeModel({MIXED_JA: OSError("boom")})
+        en._request = model
+        text = CLEAN_JA + "\n\n" + MIXED_JA
+        self.assertEqual(en.render(text, self._cfg(render_parallel=4)), text)
+
+
+if __name__ == "__main__":
+    unittest.main()

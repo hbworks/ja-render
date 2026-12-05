@@ -1,0 +1,44 @@
+name: ja-render
+version: 0.6.0
+author: masato
+description: |
+  Repair Chinese that leaked into Japanese chat output by re-rendering the affected
+  paragraph through a local PLaMo 3 Translate server. One mechanism instead of two:
+  there is no glyph table, no substitution stage and no replacement word list. A paragraph
+  is sent only when it contains a CJK character Japanese cannot spell (cp932), contains
+  Hangul, is not written in Japanese, or contains a Chinese function word from a
+  32-entry detection-only marker list (数据 情况 插件 文档 ...). Fenced blocks, indented
+  code, HTML literal elements and blank lines are never sent. A CJK-free inline span must
+  survive verbatim and identifiers must survive as substrings, or the paragraph is left
+  as written; a backticked CJK span is prose and may be rendered. Fail-open: any error,
+  timeout or rejected paragraph leaves the original.
+  Known gap: same-form Chinese not on the marker list is invisible to a charset test; the
+  table gate it replaces caught 16 of 70, this catches 14 plus the marker list.
+  Do NOT enable together with lang-gate: transform_llm_output gives the first non-empty
+  string the win and core does not chain, so one of the two would go silently dead.
+provides_hooks:
+  - transform_llm_output
+settings:
+  render_endpoint: "http://127.0.0.1:1234/v1/chat/completions"   # LM Studio
+  render_api_key_file: ""        # e.g. ~/.hermes/profiles/<p>/.env ; LM Studio needs a token
+  render_api_key_env: "LM_API_KEY"
+  render_model: "plamo-translate"
+  render_target_lang: "ja"
+  render_form: "polite"
+  render_context: ""
+  render_kana_threshold: 0.10 # below this kana share a paragraph is treated as non-Japanese
+  render_timeout: 25
+  render_min_chars: 12
+  render_check_tokens: true
+  # false = repair only the paragraphs that look contaminated (default).
+  # true  = send every prose paragraph: no detection gap, but clean Japanese is rewritten too.
+  render_all: false
+  # true = log each paragraph's source/result (200 chars). Emitted at WARNING because the
+  # plugin host drops INFO.
+  render_debug: false
+  # Paragraphs translated at once (1 = serial). LM Studio serves 4 slots.
+  render_parallel: 1
+  # Read once, at plugin registration (a reload/restart applies a change).
+  # true  = hold the whole turn: no token streaming, one final after the rewrite.
+  # false = stream as written, then the desktop swaps in the rewritten text at turn end.
+  render_hold_stream: true
