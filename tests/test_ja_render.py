@@ -84,6 +84,20 @@ class TestSignals(unittest.TestCase):
         self.assertEqual(en.non_japanese_cjk(text), ["𠀀"])
         self.assertTrue(en.needs_render(text, 0.10))
 
+    def test_cjk_extension_j_triggers_render(self):
+        # The block list stops growing: U+323B0 (Extension J) is past every BMP range and
+        # arrived after this code was written, so the plane rule has to catch it.
+        text = chr(0x323B0) + "はこの説明文で確認できます。"
+        self.assertEqual(en.non_japanese_cjk(text), [chr(0x323B0)])
+        self.assertTrue(en.needs_render(text, 0.10))
+
+    def test_emoji_do_not_trigger_render(self):
+        # Inverse guard: only planes 2 and up are treated as CJK, so an astral emoji
+        # (plane 1) must not buy a paraphrase.
+        text = "ビルドは成功しました 🎉 次に進みます。"
+        self.assertEqual(en.non_japanese_cjk(text), [])
+        self.assertFalse(en.needs_render(text, 0.10))
+
 
 class TestTriggers(unittest.TestCase):
     """Leaks a charset test cannot see: Chinese words spelled with Japanese kanji."""

@@ -55,12 +55,22 @@ _HTML_CLOSE = {
     for name in ("pre", "code", "script", "style", "textarea")
 }
 _KANA = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
-#: Extension A (U+3400-U+4DBF) and the supplementary planes (U+20000+, U+30000+) are
-#: CJK too, and cp932 cannot spell them either.
-_CJK_OR_HANGUL = re.compile(
-    r"[\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af"
-    r"\U00020000-\U0002fa1f\U00030000-\U000323af]"
+#: CJK and Hangul, by block rather than by codepoint list. Everything from U+20000 up is
+#: a CJK ideograph extension (B through J today, K and later next), so an astral character
+#: is treated as CJK without enumerating ranges that Unicode keeps extending; emoji live in
+#: plane 1 (U+1F300 and below) and are not caught here.
+_CJK_BLOCKS = (
+    ("\u1100", "\u11ff"),      # Hangul Jamo
+    ("\u3400", "\u4dbf"),      # CJK Extension A
+    ("\u4e00", "\u9fff"),      # CJK Unified Ideographs
+    ("\uac00", "\ud7af"),      # Hangul Syllables
+    ("\uf900", "\ufaff"),      # CJK Compatibility Ideographs
+    ("\U00020000", "\U0003ffff"),  # every supplementary-plane CJK extension
 )
+
+
+def _cjk_or_hangul(char: str) -> bool:
+    return any(low <= char <= high for low, high in _CJK_BLOCKS)
 
 #: Chinese function words a Japanese orthography can spell. The charset test cannot see
 #: them (``数据`` ``情况`` ``或其他``), and they are frequent in leaks, so they trigger a
@@ -195,7 +205,7 @@ def non_japanese_cjk(text: str) -> list[str]:
         return []
     found = set()
     for char in text:
-        if not _CJK_OR_HANGUL.match(char):
+        if not _cjk_or_hangul(char):
             continue
         try:
             char.encode("cp932")
@@ -248,7 +258,7 @@ def lossy_reason(source: str, target: str) -> str:
     Only CJK-free spans are held verbatim.
     """
     for span in spans(source):
-        if _CJK_OR_HANGUL.search(span):
+        if any(_cjk_or_hangul(char) for char in span):
             continue
         if span not in target:
             return "inline span %r changed" % (span[:40],)
