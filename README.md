@@ -227,7 +227,7 @@ Because `transform_llm_output` runs **once after generation completes** and `on_
 | `true` (default) | Holds the entire reply, translates, and emits once at the end (no token streaming or commentary bubbles) | Nothing is visible until generation and repair finish |
 | `false` | Streams as written; the desktop swaps the message bubble at turn end (`response_transformed`) | Contaminated paragraphs appear briefly before snapping to the repaired text |
 
-Even with `render_hold_stream: false`, **persisted conversation history stores the repaired text** (transformation runs prior to persistence). In measured runs, flagging fired on only 17 of 70 replies (24%); the rest streamed normally without modification.
+Even with `render_hold_stream: false`, **persisted conversation history stores the repaired text** (transformation runs prior to persistence). In the same `n=70` sample, 17 replies (24%) contained leak-class Chinese; clean replies were never sent.
 
 ### Render All Paragraphs (`render_all`)
 
@@ -264,16 +264,56 @@ Logs up to 200 characters of `src=` and `out=` per paragraph along with `dbg ent
 
 ## 📊 Benchmarks
 
-Measured with PLaMo 3 Translate 0.8B (`Q4_K_M`, temp `0`) on LM Studio (`:1234`), Apple M-series 32GB:
+All numbers are from recorded runs on one Apple M-series 32 GB machine, with PLaMo 3 Translate 0.8B (`Q4_K_M`, temperature `0`). The leakage A/B uses Qwen4-35B-A3B **Q3_K_XL**, the quant that actually leaked in this setup.
+
+### Effect on leakage (`n=70` replies, 2026-12-06)
+
+The 70 replies were generated fresh by Qwen4-35B-A3B `Q3_K_XL` (5 plain Japanese prompts × 14, temp `1.0`, `reasoning_effort: none`). The same stored text was then re-scored after ja-render v0.6.8 — detection on, `form: polite`, `render_parallel: 4` — so the two arms differ only by the transform.
+
+| Arm | Contaminated replies | Defects | Density /1k CJK | Paragraphs sent | Wall |
+|---|---:|---:|---:|---:|---:|
+| Q3 base | 15 / 70 (21%) | 22 | 3.34 | — | — |
+| **Q3 + ja-render v0.6.8** | **1 / 70 (1%)** | **1** | **0.15** (22× lower) | 37 | 9.6 s total |
+
+Caveats:
+* Post-hoc transform of the stored text, not a live model+plugin turn; a real turn pays the latency below.
+* One run. 22 of 70 replies were rewritten; 5 of the 37 sent paragraphs came back unchanged.
+* The remaining defect is a model miss, not a detection miss: the paragraph was sent, but PLaMo kept `异` in 「差异」 and the verifier has no "no CJK left" rule, so the output was accepted.
+* The scorer is table-based: a simplified character outside its tables is counted separately as an extra.
+* An earlier archived run (2026-12-05, v0.2 engine) measured 2.93 → 0.40, and 0.00 combined with a separate model-side mitigation; the table above is the current-version number.
+
+### Leak rate depends on the quant (`n=15`)
+
+Same 5 Japanese prompts × 3, temperature `1.0`, thinking off. This is why the 70-reply A/B above uses Q3_K_XL — the leak has to exist before it can be repaired.
+
+| Model / quant | Contaminated replies | Density /1k CJK |
+|---|---:|---:|
+| Qwen4-35B-A3B `UD-Q4_K_M` | 5 / 15 | 21.12 |
+| Qwen4-35B-A3B `UD-Q3_K_XL` | 2 / 15 | 1.45 |
+| **Qwen4-35B-A3B `UD-IQ2_M`** | **0 / 15** | **0.00** |
+| Qwen3.6-35B-A3B `UD-Q2_K_XL` | 1 / 15 | 0.66 |
+
+`0 / 15` means "not observed", not "cannot happen": the 95% upper bound is ≈20%, and each arm was run once. IQ2_M was measured with `--effort none` (its template rejects `off` with HTTP 400); the others with thinking off. The `n=15` table is 3 repetitions per prompt and the `n=70` A/B is 14, so the Q3 rate differs between the two tables (1.45 vs 3.34) from sampling alone.
+
+### Latency
+
+Single-run probes from 2026-12-05 unless a row is dated.
 
 | Metric | Measured Result |
 |---|---|
 | Single line (20 chars) | `0.09s` (`0.77s` on initial cold load) |
 | 60-character paragraph | `0.22–0.25s` |
 | 17 paragraphs (1,739 chars), serial | `5.95s` |
-| 17 paragraphs (1,739 chars), 4-parallel | `1.77s` (byte-identical) |
+| 17 paragraphs (1,739 chars), 4-parallel | `1.77s` (byte-identical output) |
+| Real turn (2026-12-06): 4 paragraphs (≈1,100 chars), 4 workers | `1.23s` |
 | Clean Japanese reply (`render_all: false`) | `0.00s` (0 API calls) |
-| Trigger rate on Qwen4-35B-A3B Q3_K_XL (`n=70`) | `17 / 70` (`24%`) |
+
+### Translator size
+
+| Model | Paragraph (105 in / 113 out) | decode | 18-token line |
+|---|---:|---:|---:|
+| 0.8B (default) | `0.55s` | `185–200 tok/s` | `0.09s` |
+| 2B | `1.70s` | `66 tok/s` | `0.29s` |
 
 ---
 
@@ -539,7 +579,7 @@ plugins:
 | `true`（既定） | 全文をホールドし、翻訳後に1回で出す。トークンストリーミングも commentary も止まる | 生成が終わるまで何も見えない |
 | `false` | 書かれたまま流し、ターン完了時にデスクトップがバブルを差し替える（`response_transformed`） | 汚染段落が一瞬そのまま見え、最後にパッと直る |
 
-`false` でも**保存される履歴は翻訳後**（変換は永続化の前）です。手元の実測では、判定に当たったのは 70 返信あたり 17 件（24%）のみで、残りは通常のストリーミングになりました。
+`false` でも**保存される履歴は翻訳後**（変換は永続化の前）です。同じ70応答のサンプルでは、混入していたのは 17 件（24%）だけで、清潔な返信は1回も送っていません。
 
 ### 全段落送信（`render_all`）
 
@@ -576,7 +616,40 @@ plugins:
 
 ## 📊 実測ベンチマーク
 
-PLaMo 3 Translate 0.8B（`Q4_K_M` / temp `0` / LM Studio `:1234` / Apple M シリーズ 32GB）：
+数値はすべて、Apple M シリーズ 32GB の同一機での記録から。翻訳は PLaMo 3 Translate 0.8B（`Q4_K_M` / temp `0`）。混入の A/B は、この環境で実際に漏れた **Q3_K_XL** を使う。
+
+### 混入への効果（70応答、2026-12-06）
+
+70応答を Qwen4-35B-A3B `Q3_K_XL` で新規生成し（素の日本語5プロンプト×14、temp `1.0`、`reasoning_effort: none`）、**同じ保存テキスト**に ja-render v0.6.8 を当てて再採点（検出 on / `form: polite` / `render_parallel: 4`）。両アームの差は変換だけ。
+
+| アーム | 混入応答 | 欠陥 | 密度 /1k CJK | 送信段落 | wall |
+|---|---:|---:|---:|---:|---:|
+| Q3 base | 15 / 70（21%） | 22 | 3.34 | — | — |
+| **Q3 + ja-render v0.6.8** | **1 / 70（1%）** | **1** | **0.15**（22倍減） | 37 | 合計 9.6 秒 |
+
+留保:
+* 保存済みテキストへの後処理であり、モデル＋プラグインを同時に回した実ターンではない（実ターンの遅延は下記）。
+* 1ラン。70応答中22件を書き換え、送信37段落のうち5段落は同一文が返った。
+* 残存1件は**検出漏れではなく生成側の取りこぼし**: 段落は送信されたが PLaMo が「差**异**」の `异` を残し、検証に「CJK が残っていないこと」の条件が無いため受理された。
+* 採点器は表ベース。表に無い簡体字は extra として別計上。
+* 2026-12-05 の旧ラン（v0.2）は 2.93 → 0.40、別途のモデル側対処との併用で 0.00。上の表が現行版の値。
+
+### 量子化で混入率が変わる（15応答）
+
+同じ日本語5プロンプト×3、temp `1.0`・thinking off。上の70応答 A/B が **Q3_K_XL** なのは、修復対象になる混入が先に存在する必要があるため。
+
+| モデル / 量子化 | 混入応答 | 密度 /1k CJK |
+|---|---:|---:|
+| Qwen4-35B-A3B `UD-Q4_K_M` | 5 / 15 | 21.12 |
+| Qwen4-35B-A3B `UD-Q3_K_XL` | 2 / 15 | 1.45 |
+| **Qwen4-35B-A3B `UD-IQ2_M`** | **0 / 15** | **0.00** |
+| Qwen3.6-35B-A3B `UD-Q2_K_XL` | 1 / 15 | 0.66 |
+
+`0 / 15` は「観測されなかった」であって「起きない」ではありません（95%上限は約20%、各アーム1回）。IQ2_M は `--effort none`（このテンプレートは `off` を HTTP 400 で拒否）、他は thinking off で測定。15応答側は各プロンプト3回、70応答側は14回なので、Q3 の値は2つの表で異なります（1.45 と 3.34。標本差）。
+
+### 遅延
+
+日付のない行は 2026-12-05 の単発計測。
 
 | 項目 | 値 |
 |---|---|
@@ -584,8 +657,15 @@ PLaMo 3 Translate 0.8B（`Q4_K_M` / temp `0` / LM Studio `:1234` / Apple M シ�
 | 60字段落 | `0.22〜0.25 秒` |
 | 17段落 1,739字・直列 | `5.95 秒` |
 | 同・4並列 | `1.77 秒`（出力はバイト一致） |
+| 実ターン（2026-12-06）: 4段落 ≒1,100字・4並列 | `1.23 秒` |
 | 清潔な返信（`render_all: false`） | `0.00 秒`（呼び出しなし） |
-| 判定の発火率（Qwen4-35B-A3B Q3_K_XL、n=70） | `17件`（`24%`） |
+
+### 翻訳モデルのサイズ
+
+| モデル | 段落（in 105 / out 113 tok） | decode | 18トークン行 |
+|---|---:|---:|---:|
+| 0.8B（既定） | `0.55 秒` | `185〜200 tok/s` | `0.09 秒` |
+| 2B | `1.70 秒` | `66 tok/s` | `0.29 秒` |
 
 ---
 
@@ -627,6 +707,7 @@ python3 -m unittest discover -s tests -v   # 72 tests
 ### v0.6.8
 * **Default endpoint aligned with the docs**: `engine.py` now defaults to LM Studio (`http://127.0.0.1:1234/v1/chat/completions`); the previous `:8001` fallback sent a fresh install to a `llama-server` that was not running. Hermes does not read the `settings:` block in `plugin.yaml`, so the engine constant is the effective default.
 * **README corrections**: cp932 examples (`步`, `处理`), profile config path (`~/.hermes/profiles/<profile>/config.yaml`), the held-turn timeout caveat, the license thresholds, and the trigger-rate wording.
+* **Benchmarks**: the README now records the fresh `n=70` leakage A/B on v0.6.8 (Q3_K_XL: 3.34 → 0.15 / 1k CJK), the `n=15` leak rate by quant (Q4 / Q3 / IQ2_M / Qwen3.6), a logged real-turn latency, and the translator-size comparison.
 
 ### v0.6.7
 * **Inline HTML handling**: Mid-line HTML elements and lone tags (e.g., mentioning `<script>`) no longer cause the entire paragraph to be treated as literal and skipped; only line-start raw-text blocks are literal, while mid-line elements/tags are kept verbatim by `lossy_reason()`.
