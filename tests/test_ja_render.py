@@ -264,6 +264,17 @@ class TestBlocks(unittest.TestCase):
         self.assertEqual([b for b in self._prose(text) if b.strip()], [text])
         self.assertEqual(self._literal(text), [])
 
+    def test_block_element_after_inline_code_keeps_the_line_literal(self):
+        # Searching only the first tag made ``<pre>`` invisible once ``<code>`` came first,
+        # and the literal content was sent.
+        text = "説明 <code>x</code> <pre>秘密の中文数据</pre> 後続です。"
+        self.assertTrue(any("秘密の中文数据" in b for b in self._literal(text)))
+        self.assertEqual([b for b in self._prose(text) if b.strip()], [])
+
+    def test_unbalanced_second_code_element_makes_the_line_literal(self):
+        text = "説明 <code>a</code> と <code>b"
+        self.assertTrue(any("<code>b" in b for b in self._literal(text)))
+
     def test_multiline_code_element_is_still_literal(self):
         text = "前の行\n<pre>\ncode 数据\n</pre>\n後ろの行"
         self.assertTrue(any("code 数据" in b for b in self._literal(text)))
@@ -293,6 +304,24 @@ class TestBlocks(unittest.TestCase):
     def test_crlf_round_trip_preserves_text(self):
         text = "```\r\nx\r\n```\r\n\r\npara\r\n"
         self.assertEqual("\n".join("\n".join(lines) for _, lines in en.prose_blocks(text)), text)
+
+    def test_no_block_element_content_is_ever_prose(self):
+        # Invariant, not a single shape: whatever the order of tags on a line, text inside
+        # a block element must never end up in a prose block (it would be sent).
+        shapes = [
+            "<pre>秘密</pre>",
+            "説明 <pre>秘密</pre>",
+            "<code>x</code> <pre>秘密</pre>",
+            "説明 <code>x</code> <pre>秘密</pre> 続き",
+            "<script>秘密</script>",
+            "<style>秘密</style>",
+            "<textarea>秘密</textarea>",
+            "前\n<pre>秘密\n深い</pre>\n後",
+        ]
+        for text in shapes:
+            prose = "\n".join(b for b in self._prose(text))
+            self.assertNotIn("秘密", prose, text)
+            self.assertNotIn("深い", prose, text)
 
     def test_round_trip_preserves_text(self):
         text = "a\n\n```\nc\n```\n\nd\n\n    e\n"
@@ -363,6 +392,20 @@ class TestRender(unittest.TestCase):
         en._request = model
         self.assertEqual(en.render(source, en.Settings()), source)
         self.assertEqual(model.seen, [source])
+
+    def test_literal_content_after_inline_code_is_never_sent(self):
+        text = "説明文 <code>x</code> <pre>秘密の中文数据</pre> 後続説明です。"
+        cfg = en.Settings(lambda key, default=None: {
+            "render_all": True, "render_min_chars": 0,
+        }.get(key, default))
+        seen = []
+        self._orig = en._request
+        en._request = lambda body, _cfg: (seen.append(body), body)[1]
+        try:
+            en.render(text, cfg)
+        finally:
+            en._request = self._orig
+        self.assertFalse(any("秘密の中文数据" in body for body in seen), seen)
 
     def test_mangled_inline_code_element_is_refused(self):
         source = "この説明文で <code>data</code> の插件を設定します。"

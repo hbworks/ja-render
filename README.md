@@ -28,7 +28,8 @@ after : これは「みんな悩んでる」の正体がそのまま反映され
 ## 仕組み
 
 1. 返信を段落に分ける（フェンス / インデントコード / `<pre>` などの塊の HTML literal / 空行は対象外。
-   同一行で閉じる `<code>…</code>` は本文として送り、その要素だけを逐語で保持する）
+   同一行で閉じる `<code>…</code>` は本文として送り、その要素だけを逐語で保持する。塊の要素が
+   同じ行に1つでもあれば、その行は literal）
 2. 段落ごとに「中国語の疑い」を**モデルを使わずに**判定する
 3. 該当した段落だけを PLaMo 3 Translate に投げ、返ってきた文を検証してから置き換える
 4. 1段落も置換できなければ何もしない（フック契約）
@@ -235,7 +236,7 @@ PLaMo 3 Translate 0.8B / LM Studio `:1234` / temp 0 / Apple M シリーズ 32GB�
 ## テスト
 
 ```bash
-python -m unittest discover -s tests -v   # 65 tests
+python -m unittest discover -s tests -v   # 69 tests
 ```
 
 ## ライセンス

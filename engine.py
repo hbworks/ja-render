@@ -49,7 +49,10 @@ STOP = ("<|plamo:tag|>", "<|plamo:bos|>")
 _BT = chr(96)
 _BT_RUN = re.compile(_BT + r"+")
 _FENCE = re.compile(r"^[ \t]*(" + _BT + r"{3,}|~{3,})")
-_HTML_LITERAL = re.compile(r"<(pre|code|script|style|textarea)\b", re.I)
+#: Block/raw-text elements: one of these anywhere on a line makes the whole line literal.
+_HTML_BLOCK = re.compile(r"<(pre|script|style|textarea)\b", re.I)
+#: ``<code>`` is inline, so it may share a line with prose (see prose_blocks).
+_HTML_CODE_OPEN = re.compile(r"<code\b", re.I)
 _HTML_CLOSE = {
     name: re.compile(r"</" + name + r"\s*>", re.I)
     for name in ("pre", "code", "script", "style", "textarea")
@@ -424,21 +427,30 @@ def prose_blocks(text: str):
             fence_char, fence_len = fence.group(1)[0], len(fence.group(1))
             current.append(line)
             continue
-        html = _HTML_LITERAL.search(line)
-        if html:
-            name = html.group(1).lower()
-            closed = _HTML_CLOSE[name].search(line, html.end())
-            if name != "code" or not closed:
-                # Raw-text/block elements are excluded whole; so is a ``<code>`` that
-                # runs past the line. Only a one-line ``<code>`` leaves a prose line.
+        html_block = _HTML_BLOCK.search(line)
+        if html_block:
+            # A block element excludes its whole line: finding only the *first* tag would
+            # let a trailing ``<pre>`` ride along in prose and get sent.
+            name = html_block.group(1).lower()
+            closed = _HTML_CLOSE[name].search(line, html_block.end())
+            flush()
+            state = "literal"
+            current.append(line)
+            if closed:
+                flush()
+                state = None
+            else:
+                in_html = name
+            continue
+        if _HTML_CODE_OPEN.search(line):
+            # One-line ``<code>`` keeps the line as prose (the element is held verbatim by
+            # lossy_reason); an element that does not close, or a second unbalanced one,
+            # makes the line literal.
+            if len(_HTML_CODE_OPEN.findall(line)) > len(_HTML_CLOSE["code"].findall(line)):
                 flush()
                 state = "literal"
+                in_html = "code"
                 current.append(line)
-                if closed:
-                    flush()
-                    state = None
-                else:
-                    in_html = name
                 continue
         indented = line.startswith("    ") or line.startswith("\t")
         wanted = "indent" if indented else None
