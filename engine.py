@@ -54,6 +54,9 @@ _HTML_CLOSE = {
     name: re.compile(r"</" + name + r"\s*>", re.I)
     for name in ("pre", "code", "script", "style", "textarea")
 }
+#: ``<code>…</code>`` on one line. Such a line is prose (only the element is literal), so
+#: the element is held verbatim by lossy_reason() instead of skipping the paragraph.
+_HTML_CODE = re.compile(r"<code\b[^>]*>.*?</code\s*>", re.I)
 _KANA = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
 #: CJK and Hangul, by block rather than by codepoint list. Everything from U+20000 up is
 #: a CJK ideograph extension (B through J today, K and later next), so an astral character
@@ -245,6 +248,11 @@ def spans(text: str) -> list[str]:
     return found
 
 
+def html_elements(text: str) -> list[str]:
+    """Inline ``<code>`` elements, which travel with the paragraph and must survive."""
+    return [m.group(0) for m in _HTML_CODE.finditer(text)]
+
+
 def identifiers(text: str) -> set[str]:
     return {m.group(0) for m in _IDENT.finditer(text)}
 
@@ -259,6 +267,9 @@ def lossy_reason(source: str, target: str) -> str:
     change, or the term the model wrapped in backticks is exactly the one that survives.
     Only CJK-free spans are held verbatim.
     """
+    for element in html_elements(source):
+        if element not in target:
+            return "html element %r changed" % (element[:40],)
     for span in spans(source):
         if any(_cjk_or_hangul(char) for char in span):
             continue
@@ -415,16 +426,20 @@ def prose_blocks(text: str):
             continue
         html = _HTML_LITERAL.search(line)
         if html:
-            flush()
-            state = "literal"
             name = html.group(1).lower()
-            current.append(line)
-            if _HTML_CLOSE[name].search(line, html.end()):
-                flush()          # opened and closed on the same line: below is prose
-                state = None
-            else:
-                in_html = name
-            continue
+            closed = _HTML_CLOSE[name].search(line, html.end())
+            if name != "code" or not closed:
+                # Raw-text/block elements are excluded whole; so is a ``<code>`` that
+                # runs past the line. Only a one-line ``<code>`` leaves a prose line.
+                flush()
+                state = "literal"
+                current.append(line)
+                if closed:
+                    flush()
+                    state = None
+                else:
+                    in_html = name
+                continue
         indented = line.startswith("    ") or line.startswith("\t")
         wanted = "indent" if indented else None
         if wanted != state:

@@ -215,6 +215,13 @@ class TestVerify(unittest.TestCase):
         self.assertEqual(en.spans(source), ["KEEP THIS"])
         self.assertIn("span", en.lossy_reason(source, "unmatched ` opener; ``CHANGED``"))
 
+    def test_inline_code_element_must_survive_verbatim(self):
+        source = "この説明文で <code>data</code> を設定します。"
+        changed = "この説明文で <code>データ</code> を設定します。"
+        self.assertIn("html element", en.lossy_reason(source, changed))
+        self.assertEqual(
+            en.lossy_reason(source, "この説明文では <code>data</code> を設定します。"), "")
+
     def test_leading_underscore_identifier_is_verified(self):
         # The leading underscore run belongs to the identifier; starting the match
         # after it is what previously yielded an empty set.
@@ -249,6 +256,18 @@ class TestBlocks(unittest.TestCase):
         text = "before <pre>keep 数据 here</pre> after"
         blocks = en.prose_blocks(text)
         self.assertTrue(any(lit and "数据" in "\n".join(lines) for lit, lines in blocks))
+
+    def test_inline_code_element_leaves_the_line_as_prose(self):
+        # Only a block element makes the line literal; an inline <code> may not stop the
+        # paragraph from being repaired (it is held verbatim by the guard instead).
+        text = "この説明文で <code>data</code> を設定します。"
+        self.assertEqual([b for b in self._prose(text) if b.strip()], [text])
+        self.assertEqual(self._literal(text), [])
+
+    def test_multiline_code_element_is_still_literal(self):
+        text = "前の行\n<pre>\ncode 数据\n</pre>\n後ろの行"
+        self.assertTrue(any("code 数据" in b for b in self._literal(text)))
+        self.assertTrue(any(b.strip() == "後ろの行" for b in self._prose(text)))
 
     def test_blank_line_splits_paragraphs(self):
         text = CLEAN_JA + "\n\n" + MIXED_JA
@@ -336,6 +355,20 @@ class TestRender(unittest.TestCase):
         out = en.render(CLEAN_JA + "\n\n" + bad, cfg)
         self.assertTrue(out.startswith("書き換えた段落です。"))
         self.assertTrue(out.endswith(bad))
+
+    def test_inline_code_line_is_sent(self):
+        # 插件 marks the paragraph as contaminated; the sentence is what reaches the model.
+        source = "この説明文で <code>data</code> の插件を設定します。"
+        model = FakeModel({})
+        en._request = model
+        self.assertEqual(en.render(source, en.Settings()), source)
+        self.assertEqual(model.seen, [source])
+
+    def test_mangled_inline_code_element_is_refused(self):
+        source = "この説明文で <code>data</code> の插件を設定します。"
+        mangled = "この説明文で <code>データ</code> のプラグインを設定します。"
+        en._request = FakeModel({source: mangled})
+        self.assertEqual(en.render(source, en.Settings()), source)
 
     def test_short_block_is_skipped(self):
         model = FakeModel({})
