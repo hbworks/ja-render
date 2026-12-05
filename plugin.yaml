@@ -1,5 +1,5 @@
 name: ja-render
-version: 0.6.7
+version: 0.6.8
 author: masato
 description: |
   Repair Chinese that leaked into Japanese chat output by re-rendering the affected
@@ -10,14 +10,19 @@ description: |
   32-entry detection-only marker list (数据 情况 插件 文档 ...). Fenced blocks, indented
   code, HTML literal elements and blank lines are never sent. A CJK-free inline span must
   survive verbatim and identifiers must survive as substrings, or the paragraph is left
-  as written; a backticked CJK span is prose and may be rendered. Fail-open: any error,
-  timeout or rejected paragraph leaves the original.
+  as written; a backticked CJK span is prose and may be rendered. Fail-open per paragraph:
+  any error, timeout or rejected paragraph leaves the original. A held turn that overruns
+  plugins.hook_callback_timeout (30s default) is withheld by core, so keep the serial worst
+  case under it. Default endpoint is LM Studio (:1234); a standalone llama-server is :8001.
   Known gap: same-form Chinese not on the marker list is invisible to a charset test; the
   table gate it replaces caught 16 of 70, this catches 14 plus the marker list.
   Do NOT enable together with lang-gate: transform_llm_output gives the first non-empty
   string the win and core does not chain, so one of the two would go silently dead.
 provides_hooks:
   - transform_llm_output
+# Documentation only: the effective defaults are the constants in engine.py. Hermes reads
+# plugins.entries.<id>.settings from config.yaml (and validates only a config_schema), so
+# editing this block does not change runtime behaviour.
 settings:
   render_endpoint: "http://127.0.0.1:1234/v1/chat/completions"   # LM Studio
   render_api_key_file: ""        # e.g. ~/.hermes/profiles/<p>/.env ; LM Studio needs a token

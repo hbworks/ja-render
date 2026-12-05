@@ -9,8 +9,9 @@ The trigger is deliberately simple: **a CJK character that cannot be written in
 Japanese (cp932)** or Hangul, or a paragraph that is not Japanese at all. Measured on
 70 real replies from the model this exists for: 24% fire.
 
-What this does *not* catch: same-form Chinese (``这个`` ``也不``), because those
-characters are ordinary Japanese characters too. The table gate could not repair that
+What this does *not* catch: same-form Chinese whose characters cp932 can spell and whose
+words are missing from ``_CN_MARKERS`` (``没有``), because those are ordinary Japanese
+characters too. The table gate could not repair that
 class either — it only warned about it — so repair capability is unchanged; only the
 warning is gone. A charset test cannot tell a model leak from a quoted Chinese source,
 which is also true of the gate it replaces.
@@ -39,7 +40,10 @@ from contextvars import copy_context
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ENDPOINT = "http://127.0.0.1:8001/v1/chat/completions"
+#: LM Studio listens here by default; a standalone ``llama-server`` is :8001. This is the
+#: effective default: Hermes reads only ``plugins.entries.<id>.settings`` from config.yaml
+#: (plugin.yaml's ``settings:`` block is documentation), so this constant must match the docs.
+DEFAULT_ENDPOINT = "http://127.0.0.1:1234/v1/chat/completions"
 DEFAULT_MODEL = "plamo-translate"
 DEFAULT_TIMEOUT = 25.0
 DEFAULT_KANA_THRESHOLD = 0.10

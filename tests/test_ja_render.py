@@ -451,6 +451,23 @@ class TestHook(unittest.TestCase):
         self.assertFalse(cfg.check_tokens)
 
 
+class TestDefaults(unittest.TestCase):
+    """The effective defaults are the constants in engine.py, not plugin.yaml."""
+
+    def test_default_endpoint_is_lm_studio(self):
+        # README and plugin.yaml target LM Studio (:1234); the engine used to fall back to
+        # :8001, so a fresh install posted to a llama-server that was not running.
+        self.assertEqual(
+            en.Settings().endpoint,
+            "http://127.0.0.1:1234/v1/chat/completions",
+        )
+
+    def test_configured_endpoint_wins(self):
+        cfg = en.Settings(lambda key, default=None: (
+            "http://127.0.0.1:9999/v1/chat/completions" if key == "render_endpoint" else default))
+        self.assertEqual(cfg.endpoint, "http://127.0.0.1:9999/v1/chat/completions")
+
+
 class TestHoldSetting(unittest.TestCase):
     """``render_hold_stream`` is read once at registration; default keeps today's behavior."""
 
